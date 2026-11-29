@@ -468,7 +468,9 @@ pub(crate) fn symmetric_create_request(key_name: &str, bit_len: u32) -> Result<C
 }
 
 /// KMIP `CreateKeyPair` request of an RSA key pair. The private key is named
-/// `PROVIDER_KEY_NAME`, the public key `<PROVIDER_KEY_NAME>_pk`; the tag goes on both.
+/// `PROVIDER_KEY_NAME`, the public key `<PROVIDER_KEY_NAME>_pk`; the tag goes on both. The
+/// usage masks are per key: the KMS ignores a mask in the common attributes, and a FIPS KMS
+/// refuses a key pair without one.
 pub(crate) fn rsa_create_key_pair_request(
     key_name: &str,
     bit_len: u32,
@@ -476,12 +478,6 @@ pub(crate) fn rsa_create_key_pair_request(
     let mut common_attributes = Attributes {
         cryptographic_algorithm: Some(CryptographicAlgorithm::RSA),
         cryptographic_length: Some(bit_len as i32),
-        cryptographic_usage_mask: Some(
-            CryptographicUsageMask::Encrypt
-                | CryptographicUsageMask::Decrypt
-                | CryptographicUsageMask::WrapKey
-                | CryptographicUsageMask::UnwrapKey,
-        ),
         ..Default::default()
     };
     common_attributes
@@ -492,10 +488,16 @@ pub(crate) fn rsa_create_key_pair_request(
         common_attributes: Some(common_attributes),
         private_key_attributes: Some(Attributes {
             name: key_names(key_name.to_owned()),
+            cryptographic_usage_mask: Some(
+                CryptographicUsageMask::Decrypt | CryptographicUsageMask::UnwrapKey,
+            ),
             ..Default::default()
         }),
         public_key_attributes: Some(Attributes {
             name: key_names(format!("{key_name}_pk")),
+            cryptographic_usage_mask: Some(
+                CryptographicUsageMask::Encrypt | CryptographicUsageMask::WrapKey,
+            ),
             ..Default::default()
         }),
         common_protection_storage_masks: None,
@@ -1068,6 +1070,17 @@ mod tests {
     #[test]
     fn rsa_request_names_private_and_public_key_and_tags_both() {
         let request = rsa_create_key_pair_request("my-rsa-key", 2048).expect("request");
+        // The KMS reads the usage mask of each key, never the common one.
+        let private = request.private_key_attributes.as_ref().expect("private");
+        assert_eq!(
+            private.cryptographic_usage_mask,
+            Some(CryptographicUsageMask::Decrypt | CryptographicUsageMask::UnwrapKey)
+        );
+        let public = request.public_key_attributes.as_ref().expect("public");
+        assert_eq!(
+            public.cryptographic_usage_mask,
+            Some(CryptographicUsageMask::Encrypt | CryptographicUsageMask::WrapKey)
+        );
         assert_eq!(
             names(&request.private_key_attributes.expect("private").name),
             ["my-rsa-key"]
