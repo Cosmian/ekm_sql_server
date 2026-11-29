@@ -26,8 +26,15 @@
 //! username = "admin"
 //! client_cert = "C:\\ProgramData\\Cosmian\\EKM\\certificates\\admin.cert.pem"
 //! client_key  = "C:\\ProgramData\\Cosmian\\EKM\\certificates\\admin.key.pem"
+//!
+//! # Optional: log in with an Auth Verifier user/password instead of mTLS.
+//! # Used for SQL logins that have no [[kms.certificates]] entry.
+//! [kms.auth_verifier]
+//! server_url = "https://auth.example.com"
+//! realm = "kms"
 //! ```
 
+use cosmian_kms_client::reexport::cosmian_http_client::AuthVerifierLoginConfig;
 use serde::Deserialize;
 use tracing::{info, warn};
 
@@ -94,6 +101,12 @@ pub struct KmsConfig {
     /// Per-user client certificate entries for mTLS authentication.
     #[serde(default)]
     pub certificates: Vec<ClientCertEntry>,
+
+    /// Optional `[kms.auth_verifier]` section. When set, a SQL login with no
+    /// `[[kms.certificates]]` entry authenticates with the `IDENTITY` / `SECRET`
+    /// of its credential, checked by the Cosmian Auth Verifier.
+    #[serde(default)]
+    pub auth_verifier: Option<AuthVerifierLoginConfig>,
 }
 
 /// `[[kms.certificates]]` — maps a SQL Server login (username) to a PEM
