@@ -35,11 +35,25 @@ Called for each SQL Server connection that uses EKM keys.
 sequenceDiagram
     participant S as SQL Server
     participant D as EKM DLL
+    participant A as Auth Verifier
 
     S->>D: SqlCryptOpenSession(credential)
     D->>D: Copy username + password from SqlCpCredential
+    alt Username has a kms.certificates entry
+        Note over D: mTLS login, password ignored
+    else No entry and kms.auth_verifier is set
+        D->>A: POST /login?realm, Basic username:password
+        alt Login accepted
+            A-->>D: JWT in the _ea_ cookie
+            D->>D: Cache a KmsClient holding the JWT, per username
+        else Refused or TOTP required
+            D-->>S: scp_err_AuthFailure
+        end
+    else No entry and no kms.auth_verifier
+        D-->>S: scp_err_AuthFailure
+    end
     D->>D: Allocate monotonic session_id
-    D->>D: Insert (session_id, credential) into SESSION_STORE
+    D->>D: Insert session_id and username into SESSION_STORE, password dropped
     D-->>S: session_id (as opaque pointer)
 
     Note over S,D: ... key operations run here ...
@@ -63,15 +77,14 @@ sequenceDiagram
 
     S->>D: SqlCryptCreateKey(session, PROVIDER_KEY_NAME, algorithm)
     D->>D: Lookup session → username
-    D->>D: Lookup mTLS cert entry for username
-    D->>D: Validate cert CN/SAN matches username
-    D->>D: get_kms_client() — return cached Arc<KmsClient>
+    D->>D: client_for_user(): mTLS client, cert CN/SAN checked
+    D->>D: or the client cached by the Auth Verifier login
 
     alt Symmetric (AES)
-        D->>K: KMIP Create (AES, bit_len, tag=PROVIDER_KEY_NAME)
+        D->>K: KMIP Create (AES, bit_len)<br/>Name = tag = PROVIDER_KEY_NAME
         K-->>D: unique_identifier (UUID)
     else Asymmetric (RSA)
-        D->>K: KMIP CreateKeyPair (RSA, bit_len, tag=PROVIDER_KEY_NAME)
+        D->>K: KMIP CreateKeyPair (RSA, bit_len)<br/>tag = PROVIDER_KEY_NAME<br/>private Name = PROVIDER_KEY_NAME<br/>public Name = PROVIDER_KEY_NAME_pk
         K-->>D: private_key_uuid, public_key_uuid
     end
 
@@ -246,7 +259,7 @@ sequenceDiagram
         C-->>D: Arc<KmsClient>
     else Cache miss
         C-->>D: None
-        D->>D: build_kms_client() — create new HTTP+mTLS client
+        D->>D: build_kms_client() — mTLS client (certificate users only)
         D->>C: write-lock — insert(username, Arc<KmsClient>)
         C-->>D: Arc<KmsClient>
     end

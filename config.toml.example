@@ -38,3 +38,18 @@ accept_invalid_certs = false
 username    = "admin"
 client_cert = "C:\\ProgramData\\Cosmian\\EKM\\certificates\\admin.cert.pem"
 client_key  = "C:\\ProgramData\\Cosmian\\EKM\\certificates\\admin.key.pem"
+
+# ── Auth Verifier login (optional) ──────────────────────────────────────────
+#
+# A SQL Server login WITHOUT a [[kms.certificates]] entry signs in with the
+# IDENTITY and SECRET of its SQL Server credential (CREATE CREDENTIAL ...
+# WITH IDENTITY = '<user>', SECRET = '<password>'): the user name and
+# password of an Auth Verifier user.  The password is checked every time a
+# session opens; the JWT the Auth Verifier returns is used toward the KMS.
+# The KMS must be started with an [auth_verifier] section for the same realm,
+# and the realm session lifetime should be at least max_age_seconds.
+# A login WITH a certificate entry keeps using mTLS and its SECRET is ignored.
+#
+# [kms.auth_verifier]
+# server_url = "https://auth.example.com"   # https, except for localhost
+# realm      = "kms"
