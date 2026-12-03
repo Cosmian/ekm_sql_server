@@ -10,7 +10,9 @@ stale_collector_period_seconds = 120
 server_url = "https://localhost:9998"
 accept_invalid_certs = true
 
+# Placeholders (@...@) are substituted by scripts\Run-CiIntegration.ps1;
+# replace them by hand when running the suite locally.
 [[kms.certificates]]
-username    = "admin"
-client_cert = "C:\\Users\\bgrieder\\projects\\cosmian_ekm_sql_server\\certificates\\admin.cert.pem"
-client_key  = "C:\\Users\\bgrieder\\projects\\cosmian_ekm_sql_server\\certificates\\admin.key.pem"
+username    = "@KMS_USERNAME@"
+client_cert = "@CLIENT_CERT@"
+client_key  = "@CLIENT_KEY@"

@@ -18,12 +18,25 @@ use std::process::Command;
 // Constants
 // ---------------------------------------------------------------------------
 
-/// The hostname\login used for Windows Authentication credential mapping.
-const WIN_LOGIN: &str = "DESKTOP-7KE1EPJ\\bgrieder";
+/// The `DOMAIN\login` used for Windows Authentication credential mapping.
+///
+/// Taken from `EKM_WIN_LOGIN`, else from `USERDOMAIN` and `USERNAME`, so the suite runs on
+/// any machine (developer box or CI runner).
+fn win_login() -> String {
+    if let Ok(login) = std::env::var("EKM_WIN_LOGIN") {
+        return login;
+    }
+    let domain = std::env::var("USERDOMAIN").expect("set EKM_WIN_LOGIN or USERDOMAIN");
+    let user = std::env::var("USERNAME").expect("set EKM_WIN_LOGIN or USERNAME");
+    format!("{domain}\\{user}")
+}
 
 /// The identity string stored in the SQL Server credential.
-/// Must match a `[[kms.certificates]] username` entry in config.toml.
-const EKM_IDENTITY: &str = "admin";
+/// Must match a `[[kms.certificates]] username` entry in config.toml, which the provider
+/// requires to equal the CN of the client certificate. Overridable with `EKM_IDENTITY`.
+fn ekm_identity() -> String {
+    std::env::var("EKM_IDENTITY").unwrap_or_else(|_| "admin".to_owned())
+}
 
 /// The name of the credential created by the tests.
 const CRED_NAME: &str = "Cosmian_IntTest_Cred";
@@ -171,34 +184,36 @@ fn t03_provider_algorithms() {
 
 #[test]
 fn t04_credential_setup() {
+    let login = win_login();
+    let identity = ekm_identity();
     // Drop any credential already mapped to this login (regardless of name).
     sqlcmd_ignore(&format!(
         "DECLARE @cred NVARCHAR(256); \
          SELECT @cred = c.name FROM sys.server_principal_credentials spc \
          JOIN sys.credentials c ON c.credential_id = spc.credential_id \
          JOIN sys.server_principals p ON p.principal_id = spc.principal_id \
-         WHERE p.name = '{WIN_LOGIN}' AND c.target_type = 'CRYPTOGRAPHIC PROVIDER'; \
+         WHERE p.name = '{login}' AND c.target_type = 'CRYPTOGRAPHIC PROVIDER'; \
          IF @cred IS NOT NULL BEGIN \
-           EXEC('ALTER LOGIN [{WIN_LOGIN}] DROP CREDENTIAL ' + @cred); \
+           EXEC('ALTER LOGIN [{login}] DROP CREDENTIAL ' + @cred); \
            EXEC('DROP CREDENTIAL ' + @cred); \
          END"
     ));
     // Also drop our specific test credential if it exists
     sqlcmd_ignore(&format!(
-        "ALTER LOGIN [{WIN_LOGIN}] DROP CREDENTIAL {CRED_NAME};"
+        "ALTER LOGIN [{login}] DROP CREDENTIAL {CRED_NAME};"
     ));
     sqlcmd_ignore(&format!("DROP CREDENTIAL {CRED_NAME};"));
 
     // Create credential with identity matching config.toml [[kms.certificates]] username
     sqlcmd_ok(&format!(
         "CREATE CREDENTIAL {CRED_NAME} \
-         WITH IDENTITY = '{EKM_IDENTITY}', SECRET = 'unused' \
+         WITH IDENTITY = '{identity}', SECRET = 'unused' \
          FOR CRYPTOGRAPHIC PROVIDER CosmianEKM;"
     ));
 
     // Map to current Windows login
     sqlcmd_ok(&format!(
-        "ALTER LOGIN [{WIN_LOGIN}] ADD CREDENTIAL {CRED_NAME};"
+        "ALTER LOGIN [{login}] ADD CREDENTIAL {CRED_NAME};"
     ));
 
     // Verify
@@ -206,7 +221,7 @@ fn t04_credential_setup() {
         "SELECT name, credential_identity FROM sys.credentials WHERE name = '{CRED_NAME}';"
     ));
     assert!(
-        out.contains(EKM_IDENTITY),
+        out.contains(&identity),
         "Credential identity mismatch.\nOutput: {out}"
     );
 }
@@ -328,6 +343,7 @@ fn t07_symmetric_encrypt_decrypt() {
 
 #[test]
 fn t08_tde_encryption() {
+    let identity = ekm_identity();
     sqlcmd_ignore("ALTER DATABASE CosmianEKMTestTDE SET ENCRYPTION OFF;");
     // Give SQL Server a moment to handle TDE shutdown
     std::thread::sleep(std::time::Duration::from_secs(2));
@@ -344,7 +360,7 @@ fn t08_tde_encryption() {
     sqlcmd_ok("CREATE LOGIN Cosmian_TDE_Login FROM ASYMMETRIC KEY Cosmian_TestKey_RSA;");
     sqlcmd_ok(&format!(
         "CREATE CREDENTIAL Cosmian_TDE_Cred \
-         WITH IDENTITY = '{EKM_IDENTITY}', SECRET = 'unused' \
+         WITH IDENTITY = '{identity}', SECRET = 'unused' \
          FOR CRYPTOGRAPHIC PROVIDER CosmianEKM;"
     ));
     sqlcmd_ok("ALTER LOGIN Cosmian_TDE_Login ADD CREDENTIAL Cosmian_TDE_Cred;");
@@ -501,6 +517,7 @@ fn t12_provider_keys_dmv() {
 
 #[test]
 fn t99_cleanup() {
+    let login = win_login();
     // TDE cleanup (must disable before dropping)
     sqlcmd_ignore("ALTER DATABASE CosmianEKMTestTDE SET ENCRYPTION OFF;");
     std::thread::sleep(std::time::Duration::from_secs(3));
@@ -523,7 +540,7 @@ fn t99_cleanup() {
 
     // Credential
     sqlcmd_ignore(&format!(
-        "ALTER LOGIN [{WIN_LOGIN}] DROP CREDENTIAL {CRED_NAME};"
+        "ALTER LOGIN [{login}] DROP CREDENTIAL {CRED_NAME};"
     ));
     sqlcmd_ignore(&format!("DROP CREDENTIAL {CRED_NAME};"));
 }
