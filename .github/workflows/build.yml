@@ -6,12 +6,11 @@ on:
     branches:
       - main
       - develop
-    tags:
-      - 'v*'
   pull_request:
     branches:
       - main
       - develop
+  workflow_call:
 
 jobs:
   build:
@@ -140,7 +139,7 @@ jobs:
   sign:
     name: Sign DLL with Azure Trusted Signing
     needs: build
-    uses: Cosmian/reusable_scripts/.github/workflows/sign-windows-artifacts.yml@develop
+    uses: Cosmian/reusable_scripts/.github/workflows/sign-windows-artifacts.yml@5ce4441fae1f71302cd7dae63fac432f1ca9884c # develop
     with:
       artifact-to-download: cosmian-ekm-sql-server-unsigned
       files-folder: to-sign

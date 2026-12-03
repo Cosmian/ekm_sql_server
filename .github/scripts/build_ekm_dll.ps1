@@ -48,7 +48,7 @@ function Build-EkmDll {
     # -------------------------------------------------------------------------
     # Build the cdylib (DLL only; --lib skips the generate-certs binary)
     # -------------------------------------------------------------------------
-    Invoke-NativeCommand cargo build --release --lib
+    Invoke-NativeCommand cargo build --release --lib --locked
 
     $dll = "target\release\cosmian_ekm_sql_server.dll"
     if (-not (Test-Path $dll)) {
