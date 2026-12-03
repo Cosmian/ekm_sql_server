@@ -322,7 +322,7 @@ pub fn login_with_password(
         .as_deref()
         .ok_or_else(|| KmsError::ConfigError("kms.server_url not set in config.toml".into()))?;
 
-    let rt = tokio::runtime::Runtime::new()
+    let rt = runtime()
         .map_err(|e| KmsError::AuthFailed(format!("tokio runtime: {e}")))?;
     let step = rt
         .block_on(auth_verifier_login(
