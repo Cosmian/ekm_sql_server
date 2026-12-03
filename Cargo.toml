@@ -1,14 +1,13 @@
 [package]
 name = "cosmian_ekm_sql_server"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 
 [lib]
 crate-type = ["cdylib"]
 
 [dependencies]
-cosmian_kms_client = "5.16"
-cosmian_http_client = "0.7"
+cosmian_kms_client = "5.29"
 tokio = { version = "1", features = ["rt-multi-thread"] }
 x509-cert = { version = "0.2", features = ["pem"] }
 openssl = "0.10"

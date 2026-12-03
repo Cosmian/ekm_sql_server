@@ -20,8 +20,18 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, RwLock};
 
 use crate::config::{ClientCertEntry, KmsConfig};
-use cosmian_http_client::HttpClientConfig;
-use cosmian_kms_client::{KmsClient, KmsClientConfig};
+use cosmian_kms_client::{
+    KmsClient, KmsClientConfig,
+    kmip_0::kmip_types::CryptographicUsageMask,
+    kmip_2_1::{
+        extra::tagging::VENDOR_ID_COSMIAN,
+        kmip_attributes::Attributes,
+        kmip_objects::ObjectType,
+        kmip_operations::{Create, CreateKeyPair},
+        kmip_types::{CryptographicAlgorithm, Name, NameType},
+    },
+    reexport::cosmian_http_client::{AuthVerifierLoginStep, HttpClientConfig, auth_verifier_login},
+};
 use tracing::info;
 
 // ---------------------------------------------------------------------------
@@ -55,6 +65,8 @@ pub enum KmsError {
     DecryptError(String),
     /// KMIP Export failed.
     ExportError(String),
+    /// Auth Verifier login failed (wrong credentials, TOTP required, network error).
+    AuthFailed(String),
 }
 
 impl std::fmt::Display for KmsError {
@@ -79,6 +91,7 @@ impl std::fmt::Display for KmsError {
             Self::EncryptError(e) => write!(f, "encryption failed on KMS: {e}"),
             Self::DecryptError(e) => write!(f, "decryption failed on KMS: {e}"),
             Self::ExportError(e) => write!(f, "key export failed on KMS: {e}"),
+            Self::AuthFailed(e) => write!(f, "Auth Verifier authentication failed: {e}"),
         }
     }
 }
@@ -174,13 +187,18 @@ fn validate_cert_identity(cert_path: &str, expected_username: &str) -> Result<()
 /// callers can cheaply clone the reference without rebuilding the HTTP stack.
 static KMS_CLIENT_CACHE: OnceLock<RwLock<HashMap<String, Arc<KmsClient>>>> = OnceLock::new();
 
+/// The process-wide per-username client cache.
+fn client_cache() -> &'static RwLock<HashMap<String, Arc<KmsClient>>> {
+    KMS_CLIENT_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
 /// Return a cached `Arc<KmsClient>` for the given username, building one if
 /// this is the first use.
 fn get_kms_client(
     kms_config: &KmsConfig,
     cert_entry: &ClientCertEntry,
 ) -> Result<Arc<KmsClient>, KmsError> {
-    let cache = KMS_CLIENT_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    let cache = client_cache();
     let key = cert_entry.username.clone();
 
     // Fast path: already cached.
@@ -217,18 +235,104 @@ fn build_kms_client(
     let http_config = HttpClientConfig {
         server_url: server_url.to_string(),
         accept_invalid_certs: kms_config.accept_invalid_certs,
-        ssl_client_pem_cert_path: Some(cert_entry.client_cert.clone()),
-        ssl_client_pem_key_path: Some(cert_entry.client_key.clone()),
+        tls_client_pem_cert_path: Some(cert_entry.client_cert.clone()),
+        tls_client_pem_key_path: Some(cert_entry.client_key.clone()),
         ..Default::default()
     };
 
+    new_kms_client(http_config)
+}
+
+/// Build a `KmsClient` from an HTTP configuration.
+fn new_kms_client(http_config: HttpClientConfig) -> Result<KmsClient, KmsError> {
     let config = KmsClientConfig {
         http_config,
-        gmail_api_conf: None,
         print_json: Some(false),
+        ..Default::default()
     };
 
     KmsClient::new_with_config(config).map_err(|e| KmsError::ClientBuildError(e.to_string()))
+}
+
+/// The `[[kms.certificates]]` entry of a SQL login (case-insensitive), if any.
+fn find_cert_entry<'a>(kms_config: &'a KmsConfig, username: &str) -> Option<&'a ClientCertEntry> {
+    kms_config
+        .certificates
+        .iter()
+        .find(|c| c.username.eq_ignore_ascii_case(username))
+}
+
+/// Return the KMS client of a SQL login.
+///
+/// A login with a `[[kms.certificates]]` entry gets an mTLS client, after checking that the
+/// certificate identity matches the login. Any other login must have signed in with
+/// [`login_with_password`] when its session was opened; that call cached its client.
+pub fn client_for_user(kms_config: &KmsConfig, username: &str) -> Result<Arc<KmsClient>, KmsError> {
+    if let Some(cert_entry) = find_cert_entry(kms_config, username) {
+        validate_cert_identity(&cert_entry.client_cert, username)?;
+        return get_kms_client(kms_config, cert_entry);
+    }
+    client_cache()
+        .read()
+        .map_err(|_| KmsError::ClientBuildError("client cache lock poisoned".into()))?
+        .get(username)
+        .cloned()
+        .ok_or_else(|| KmsError::NoCertForUser(username.to_string()))
+}
+
+/// Authenticate a SQL login with the `IDENTITY` / `SECRET` of its credential.
+///
+/// - A login with a `[[kms.certificates]]` entry authenticates with mTLS; the password is ignored.
+/// - Otherwise the user and password are checked by the Auth Verifier of `[kms.auth_verifier]`.
+///   On success the JWT it returns is used toward the KMS, in a client cached for the login
+///   (replacing the previous one, so each session open refreshes the token).
+pub fn login_with_password(
+    kms_config: &KmsConfig,
+    username: &str,
+    password: &str,
+) -> Result<(), KmsError> {
+    if find_cert_entry(kms_config, username).is_some() {
+        return Ok(());
+    }
+    let auth_verifier = kms_config
+        .auth_verifier
+        .as_ref()
+        .ok_or_else(|| KmsError::NoCertForUser(username.to_string()))?;
+    let server_url = kms_config
+        .server_url
+        .as_deref()
+        .ok_or_else(|| KmsError::ConfigError("kms.server_url not set in config.toml".into()))?;
+
+    let rt = tokio::runtime::Runtime::new()
+        .map_err(|e| KmsError::AuthFailed(format!("tokio runtime: {e}")))?;
+    let step = rt
+        .block_on(auth_verifier_login(
+            auth_verifier,
+            username,
+            password,
+            kms_config.accept_invalid_certs,
+            None,
+        ))
+        .map_err(|e| KmsError::AuthFailed(e.to_string()))?;
+    let jwt = match step {
+        AuthVerifierLoginStep::Authenticated(jwt) => jwt,
+        AuthVerifierLoginStep::TotpRequired => {
+            return Err(KmsError::AuthFailed("TOTP not supported".into()));
+        }
+    };
+
+    let client = Arc::new(new_kms_client(HttpClientConfig {
+        server_url: server_url.to_string(),
+        accept_invalid_certs: kms_config.accept_invalid_certs,
+        access_token: Some(jwt),
+        ..Default::default()
+    })?);
+    client_cache()
+        .write()
+        .map_err(|_| KmsError::ClientBuildError("client cache lock poisoned".into()))?
+        .insert(username.to_string(), client);
+    info!(username, "Auth Verifier login succeeded");
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -301,20 +405,10 @@ pub fn create_key(
     is_symmetric: bool,
     bit_len: u32,
 ) -> Result<[u8; 16], KmsError> {
-    // 1. Find certificate entry for this username
-    let cert_entry = kms_config
-        .certificates
-        .iter()
-        .find(|c| c.username.eq_ignore_ascii_case(username))
-        .ok_or_else(|| KmsError::NoCertForUser(username.to_string()))?;
+    // 1. KMS client for this SQL login (mTLS, or the Auth Verifier JWT; cached per username)
+    let kms_client = client_for_user(kms_config, username)?;
 
-    // 2. Validate certificate CN/SAN matches the SQL login
-    validate_cert_identity(&cert_entry.client_cert, username)?;
-
-    // 3. Build KMS client with mTLS (cached per username)
-    let kms_client = get_kms_client(kms_config, cert_entry)?;
-
-    // 4. Create key via KMIP (sync wrapper around async operations)
+    // 2. Create key via KMIP (sync wrapper around async operations)
     let rt = tokio::runtime::Runtime::new()
         .map_err(|e| KmsError::CreateKeyError(format!("tokio runtime: {e}")))?;
 
@@ -333,13 +427,84 @@ pub fn create_key(
         "Key created on Cosmian KMS"
     );
 
-    // 5. Convert the KMIP unique-ID (UUID string) to a 16-byte thumbprint
+    // 3. Convert the KMIP unique-ID (UUID string) to a 16-byte thumbprint
     uuid_str_to_bytes(&unique_id)
 }
 
 // ---------------------------------------------------------------------------
 // KMIP async helpers
 // ---------------------------------------------------------------------------
+
+/// KMIP `Name` attribute holding a `PROVIDER_KEY_NAME`.
+fn key_names(name: String) -> Option<Vec<Name>> {
+    Some(vec![Name {
+        name_value: name,
+        name_type: NameType::UninterpretedTextString,
+    }])
+}
+
+/// KMIP `Create` request of a symmetric (AES) key. The `PROVIDER_KEY_NAME` is its KMIP `Name`
+/// and also a tag (older providers set only the tag).
+pub(crate) fn symmetric_create_request(key_name: &str, bit_len: u32) -> Result<Create, KmsError> {
+    let mut attributes = Attributes {
+        cryptographic_algorithm: Some(CryptographicAlgorithm::AES),
+        cryptographic_length: Some(bit_len as i32),
+        cryptographic_usage_mask: Some(
+            CryptographicUsageMask::Encrypt | CryptographicUsageMask::Decrypt,
+        ),
+        object_type: Some(ObjectType::SymmetricKey),
+        name: key_names(key_name.to_owned()),
+        ..Default::default()
+    };
+    attributes
+        .set_tags(VENDOR_ID_COSMIAN, [key_name])
+        .map_err(|e| KmsError::CreateKeyError(e.to_string()))?;
+
+    Ok(Create {
+        object_type: ObjectType::SymmetricKey,
+        attributes,
+        protection_storage_masks: None,
+    })
+}
+
+/// KMIP `CreateKeyPair` request of an RSA key pair. The private key is named
+/// `PROVIDER_KEY_NAME`, the public key `<PROVIDER_KEY_NAME>_pk`; the tag goes on both. The
+/// usage masks are per key: the KMS ignores a mask in the common attributes, and a FIPS KMS
+/// refuses a key pair without one.
+pub(crate) fn rsa_create_key_pair_request(
+    key_name: &str,
+    bit_len: u32,
+) -> Result<CreateKeyPair, KmsError> {
+    let mut common_attributes = Attributes {
+        cryptographic_algorithm: Some(CryptographicAlgorithm::RSA),
+        cryptographic_length: Some(bit_len as i32),
+        ..Default::default()
+    };
+    common_attributes
+        .set_tags(VENDOR_ID_COSMIAN, [key_name])
+        .map_err(|e| KmsError::CreateKeyError(e.to_string()))?;
+
+    Ok(CreateKeyPair {
+        common_attributes: Some(common_attributes),
+        private_key_attributes: Some(Attributes {
+            name: key_names(key_name.to_owned()),
+            cryptographic_usage_mask: Some(
+                CryptographicUsageMask::Decrypt | CryptographicUsageMask::UnwrapKey,
+            ),
+            ..Default::default()
+        }),
+        public_key_attributes: Some(Attributes {
+            name: key_names(format!("{key_name}_pk")),
+            cryptographic_usage_mask: Some(
+                CryptographicUsageMask::Encrypt | CryptographicUsageMask::WrapKey,
+            ),
+            ..Default::default()
+        }),
+        common_protection_storage_masks: None,
+        private_protection_storage_masks: None,
+        public_protection_storage_masks: None,
+    })
+}
 
 /// Create a symmetric key (AES) via the KMIP `Create` operation.
 /// The KMS generates the key material server-side.
@@ -348,34 +513,8 @@ async fn create_symmetric_key(
     key_name: &str,
     bit_len: u32,
 ) -> Result<String, KmsError> {
-    use cosmian_kms_client::kmip_0::kmip_types::CryptographicUsageMask;
-    use cosmian_kms_client::kmip_2_1::{
-        kmip_attributes::Attributes, kmip_objects::ObjectType, kmip_operations::Create,
-        kmip_types::CryptographicAlgorithm,
-    };
-
-    let mut attributes = Attributes {
-        cryptographic_algorithm: Some(CryptographicAlgorithm::AES),
-        cryptographic_length: Some(bit_len as i32),
-        cryptographic_usage_mask: Some(
-            CryptographicUsageMask::Encrypt | CryptographicUsageMask::Decrypt,
-        ),
-        object_type: Some(ObjectType::SymmetricKey),
-        ..Default::default()
-    };
-    // Store the PROVIDER_KEY_NAME as a tag so we can retrieve it later.
-    attributes
-        .set_tags([key_name])
-        .map_err(|e| KmsError::CreateKeyError(e.to_string()))?;
-
-    let request = Create {
-        object_type: ObjectType::SymmetricKey,
-        attributes,
-        protection_storage_masks: None,
-    };
-
     let response = client
-        .create(request)
+        .create(symmetric_create_request(key_name, bit_len)?)
         .await
         .map_err(|e| KmsError::CreateKeyError(e.to_string()))?;
 
@@ -389,39 +528,8 @@ async fn create_asymmetric_key_pair(
     key_name: &str,
     bit_len: u32,
 ) -> Result<String, KmsError> {
-    use cosmian_kms_client::kmip_0::kmip_types::CryptographicUsageMask;
-    use cosmian_kms_client::kmip_2_1::{
-        kmip_attributes::Attributes, kmip_operations::CreateKeyPair,
-        kmip_types::CryptographicAlgorithm,
-    };
-
-    let mut common_attributes = Attributes {
-        cryptographic_algorithm: Some(CryptographicAlgorithm::RSA),
-        cryptographic_length: Some(bit_len as i32),
-        cryptographic_usage_mask: Some(
-            CryptographicUsageMask::Encrypt
-                | CryptographicUsageMask::Decrypt
-                | CryptographicUsageMask::WrapKey
-                | CryptographicUsageMask::UnwrapKey,
-        ),
-        ..Default::default()
-    };
-    // Store the PROVIDER_KEY_NAME as a tag so we can retrieve it later.
-    common_attributes
-        .set_tags([key_name])
-        .map_err(|e| KmsError::CreateKeyError(e.to_string()))?;
-
-    let request = CreateKeyPair {
-        common_attributes: Some(common_attributes),
-        private_key_attributes: None,
-        public_key_attributes: None,
-        common_protection_storage_masks: None,
-        private_protection_storage_masks: None,
-        public_protection_storage_masks: None,
-    };
-
     let response = client
-        .create_key_pair(request)
+        .create_key_pair(rsa_create_key_pair_request(key_name, bit_len)?)
         .await
         .map_err(|e| KmsError::CreateKeyError(e.to_string()))?;
 
@@ -442,14 +550,7 @@ pub fn destroy_key(
     let uuid = thumbprint_to_uuid(thumb_bytes)
         .ok_or_else(|| KmsError::InvalidUniqueId("thumbprint too short".into()))?;
 
-    let cert_entry = kms_config
-        .certificates
-        .iter()
-        .find(|c| c.username.eq_ignore_ascii_case(username))
-        .ok_or_else(|| KmsError::NoCertForUser(username.to_string()))?;
-
-    validate_cert_identity(&cert_entry.client_cert, username)?;
-    let kms_client = get_kms_client(kms_config, cert_entry)?;
+    let kms_client = client_for_user(kms_config, username)?;
 
     let rt = tokio::runtime::Runtime::new()
         .map_err(|e| KmsError::DestroyKeyError(format!("tokio runtime: {e}")))?;
@@ -475,6 +576,7 @@ pub fn destroy_key(
             unique_identifier: Some(UniqueIdentifier::TextString(uuid.clone())),
             remove: false,
             cascade: true,
+            expected_object_type: None,
         };
         kms_client
             .destroy(destroy_req)
@@ -509,14 +611,7 @@ pub fn get_key_info_by_id(
     username: &str,
     uuid: &str,
 ) -> Result<KeyInfo, KmsError> {
-    let cert_entry = kms_config
-        .certificates
-        .iter()
-        .find(|c| c.username.eq_ignore_ascii_case(username))
-        .ok_or_else(|| KmsError::NoCertForUser(username.to_string()))?;
-
-    validate_cert_identity(&cert_entry.client_cert, username)?;
-    let kms_client = get_kms_client(kms_config, cert_entry)?;
+    let kms_client = client_for_user(kms_config, username)?;
 
     let rt = tokio::runtime::Runtime::new()
         .map_err(|e| KmsError::GetKeyError(format!("tokio runtime: {e}")))?;
@@ -570,7 +665,7 @@ async fn get_key_info_async(client: &KmsClient, uuid: &str) -> Result<KeyInfo, K
         .unwrap_or(false);
 
     // Retrieve the PROVIDER_KEY_NAME stored as a tag during creation.
-    let tags = attrs.get_tags();
+    let tags = attrs.get_tags(VENDOR_ID_COSMIAN);
     info!(
         uuid,
         tags = ?tags,
@@ -612,14 +707,7 @@ pub fn encrypt(
     let uuid = thumbprint_to_uuid(thumb_bytes)
         .ok_or_else(|| KmsError::InvalidUniqueId("thumbprint too short".into()))?;
 
-    let cert_entry = kms_config
-        .certificates
-        .iter()
-        .find(|c| c.username.eq_ignore_ascii_case(username))
-        .ok_or_else(|| KmsError::NoCertForUser(username.to_string()))?;
-
-    validate_cert_identity(&cert_entry.client_cert, username)?;
-    let kms_client = get_kms_client(kms_config, cert_entry)?;
+    let kms_client = client_for_user(kms_config, username)?;
 
     let rt = tokio::runtime::Runtime::new()
         .map_err(|e| KmsError::EncryptError(format!("tokio runtime: {e}")))?;
@@ -660,12 +748,12 @@ async fn encrypt_rsa_async(
     pk_uuid: &str,
     plaintext: &[u8],
 ) -> Result<(Vec<u8>, Option<Vec<u8>>), KmsError> {
+    use cosmian_kms_client::cosmian_kmip::SensitiveBytes;
     use cosmian_kms_client::kmip_0::kmip_types::{HashingAlgorithm, PaddingMethod};
     use cosmian_kms_client::kmip_2_1::{
         kmip_operations::Encrypt,
         kmip_types::{CryptographicAlgorithm, CryptographicParameters, UniqueIdentifier},
     };
-    use zeroize::Zeroizing;
 
     let crypto_params = CryptographicParameters {
         cryptographic_algorithm: Some(CryptographicAlgorithm::RSA),
@@ -677,7 +765,7 @@ async fn encrypt_rsa_async(
     let request = Encrypt {
         unique_identifier: Some(UniqueIdentifier::TextString(pk_uuid.to_string())),
         cryptographic_parameters: Some(crypto_params),
-        data: Some(Zeroizing::new(plaintext.to_vec())),
+        data: Some(SensitiveBytes::from(plaintext)),
         i_v_counter_nonce: None,
         correlation_value: None,
         init_indicator: None,
@@ -694,7 +782,7 @@ async fn encrypt_rsa_async(
         .data
         .ok_or_else(|| KmsError::EncryptError("no ciphertext in KMS response".into()))?;
 
-    Ok((ciphertext, None))
+    Ok((ciphertext.to_vec(), None))
 }
 
 /// AES encryption via the KMS Encrypt KMIP endpoint.
@@ -704,12 +792,12 @@ async fn encrypt_symmetric_async(
     plaintext: &[u8],
     iv: Option<&[u8]>,
 ) -> Result<(Vec<u8>, Option<Vec<u8>>), KmsError> {
+    use cosmian_kms_client::cosmian_kmip::SensitiveBytes;
     use cosmian_kms_client::kmip_0::kmip_types::BlockCipherMode;
     use cosmian_kms_client::kmip_2_1::{
         kmip_operations::Encrypt,
         kmip_types::{CryptographicAlgorithm, CryptographicParameters, UniqueIdentifier},
     };
-    use zeroize::Zeroizing;
 
     let crypto_params = Some(CryptographicParameters {
         block_cipher_mode: Some(BlockCipherMode::CBC),
@@ -720,8 +808,8 @@ async fn encrypt_symmetric_async(
     let request = Encrypt {
         unique_identifier: Some(UniqueIdentifier::TextString(uuid.to_string())),
         cryptographic_parameters: crypto_params,
-        data: Some(Zeroizing::new(plaintext.to_vec())),
-        i_v_counter_nonce: iv.map(|v| v.to_vec()),
+        data: Some(SensitiveBytes::from(plaintext)),
+        i_v_counter_nonce: iv.map(SensitiveBytes::from),
         correlation_value: None,
         init_indicator: None,
         final_indicator: None,
@@ -737,7 +825,10 @@ async fn encrypt_symmetric_async(
         .data
         .ok_or_else(|| KmsError::EncryptError("no ciphertext in response".into()))?;
 
-    Ok((ciphertext, response.i_v_counter_nonce))
+    Ok((
+        ciphertext.to_vec(),
+        response.i_v_counter_nonce.map(|nonce| nonce.to_vec()),
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -758,14 +849,7 @@ pub fn decrypt(
     let uuid = thumbprint_to_uuid(thumb_bytes)
         .ok_or_else(|| KmsError::InvalidUniqueId("thumbprint too short".into()))?;
 
-    let cert_entry = kms_config
-        .certificates
-        .iter()
-        .find(|c| c.username.eq_ignore_ascii_case(username))
-        .ok_or_else(|| KmsError::NoCertForUser(username.to_string()))?;
-
-    validate_cert_identity(&cert_entry.client_cert, username)?;
-    let kms_client = get_kms_client(kms_config, cert_entry)?;
+    let kms_client = client_for_user(kms_config, username)?;
 
     let rt = tokio::runtime::Runtime::new()
         .map_err(|e| KmsError::DecryptError(format!("tokio runtime: {e}")))?;
@@ -848,6 +932,7 @@ async fn decrypt_symmetric_async(
     ciphertext: &[u8],
     iv: Option<&[u8]>,
 ) -> Result<Vec<u8>, KmsError> {
+    use cosmian_kms_client::cosmian_kmip::SensitiveBytes;
     use cosmian_kms_client::kmip_0::kmip_types::BlockCipherMode;
     use cosmian_kms_client::kmip_2_1::{
         kmip_operations::Decrypt,
@@ -864,7 +949,7 @@ async fn decrypt_symmetric_async(
         unique_identifier: Some(UniqueIdentifier::TextString(uuid.to_string())),
         cryptographic_parameters: crypto_params,
         data: Some(ciphertext.to_vec()),
-        i_v_counter_nonce: iv.map(|v| v.to_vec()),
+        i_v_counter_nonce: iv.map(SensitiveBytes::from),
         correlation_value: None,
         init_indicator: None,
         final_indicator: None,
@@ -899,14 +984,7 @@ pub fn export_public_key(
     let uuid = thumbprint_to_uuid(thumb_bytes)
         .ok_or_else(|| KmsError::InvalidUniqueId("thumbprint too short".into()))?;
 
-    let cert_entry = kms_config
-        .certificates
-        .iter()
-        .find(|c| c.username.eq_ignore_ascii_case(username))
-        .ok_or_else(|| KmsError::NoCertForUser(username.to_string()))?;
-
-    validate_cert_identity(&cert_entry.client_cert, username)?;
-    let kms_client = get_kms_client(kms_config, cert_entry)?;
+    let kms_client = client_for_user(kms_config, username)?;
 
     let rt = tokio::runtime::Runtime::new()
         .map_err(|e| KmsError::ExportError(format!("tokio runtime: {e}")))?;
@@ -955,4 +1033,173 @@ async fn export_public_key_async(client: &KmsClient, uuid: &str) -> Result<Vec<u
     let key_bytes = key_bytes.to_vec();
 
     Ok(key_bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        io::{Read as _, Write as _},
+        net::TcpListener,
+        thread::JoinHandle,
+    };
+
+    use cosmian_kms_client::reexport::cosmian_http_client::AuthVerifierLoginConfig;
+
+    use super::*;
+
+    fn names(names: &Option<Vec<Name>>) -> Vec<&str> {
+        names
+            .iter()
+            .flatten()
+            .map(|n| n.name_value.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn symmetric_request_has_name_and_tag() {
+        let request = symmetric_create_request("my-aes-key", 256).expect("request");
+        assert_eq!(names(&request.attributes.name), ["my-aes-key"]);
+        assert!(
+            request
+                .attributes
+                .get_tags(VENDOR_ID_COSMIAN)
+                .contains("my-aes-key")
+        );
+    }
+
+    #[test]
+    fn rsa_request_names_private_and_public_key_and_tags_both() {
+        let request = rsa_create_key_pair_request("my-rsa-key", 2048).expect("request");
+        // The KMS reads the usage mask of each key, never the common one.
+        let private = request.private_key_attributes.as_ref().expect("private");
+        assert_eq!(
+            private.cryptographic_usage_mask,
+            Some(CryptographicUsageMask::Decrypt | CryptographicUsageMask::UnwrapKey)
+        );
+        let public = request.public_key_attributes.as_ref().expect("public");
+        assert_eq!(
+            public.cryptographic_usage_mask,
+            Some(CryptographicUsageMask::Encrypt | CryptographicUsageMask::WrapKey)
+        );
+        assert_eq!(
+            names(&request.private_key_attributes.expect("private").name),
+            ["my-rsa-key"]
+        );
+        assert_eq!(
+            names(&request.public_key_attributes.expect("public").name),
+            ["my-rsa-key_pk"]
+        );
+        assert!(
+            request
+                .common_attributes
+                .expect("common")
+                .get_tags(VENDOR_ID_COSMIAN)
+                .contains("my-rsa-key")
+        );
+    }
+
+    /// One-shot HTTP server on a loopback port standing in for the Auth Verifier: answers the
+    /// first request with `status_line` and the `_ea_` session cookie, and returns the raw
+    /// request it received.
+    fn mock_auth_verifier(status_line: &'static str) -> (String, JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("local addr"));
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut request = Vec::new();
+            let mut chunk = [0_u8; 1024];
+            loop {
+                let read = stream.read(&mut chunk).expect("read");
+                assert!(
+                    read > 0,
+                    "connection closed before the request was complete"
+                );
+                request.extend_from_slice(&chunk[..read]);
+                let text = String::from_utf8_lossy(&request).into_owned();
+                if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                    let length: usize = head
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(str::to_owned)
+                        })
+                        .map_or(0, |v| v.trim().parse().expect("content-length"));
+                    if body.len() >= length {
+                        break;
+                    }
+                }
+            }
+            let body = r#"{"next_step":"Authenticated"}"#;
+            let response = format!(
+                "{status_line}\r\nContent-Type: application/json\r\n\
+                 Set-Cookie: _ea_=test-jwt; Path=/; HttpOnly\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).expect("write");
+            String::from_utf8_lossy(&request).into_owned()
+        });
+        (url, handle)
+    }
+
+    fn config_with_auth_verifier(auth_verifier_url: String) -> KmsConfig {
+        KmsConfig {
+            server_url: Some("http://127.0.0.1:9998".to_owned()),
+            auth_verifier: Some(AuthVerifierLoginConfig {
+                server_url: auth_verifier_url,
+                realm: "kms".to_owned(),
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn login_of_certificate_user_ignores_password_and_network() {
+        let config = KmsConfig {
+            certificates: vec![ClientCertEntry {
+                username: "Admin".to_owned(),
+                client_cert: "unused.pem".to_owned(),
+                client_key: "unused.key".to_owned(),
+            }],
+            ..Default::default()
+        };
+        login_with_password(&config, "admin", "unused").expect("mTLS user");
+    }
+
+    #[test]
+    fn login_without_certificate_or_auth_verifier_is_refused() {
+        let result = login_with_password(&KmsConfig::default(), "sqluser-none", "pw");
+        assert!(matches!(result, Err(KmsError::NoCertForUser(_))));
+        assert!(matches!(
+            client_for_user(&KmsConfig::default(), "sqluser-none"),
+            Err(KmsError::NoCertForUser(_))
+        ));
+    }
+
+    #[test]
+    fn login_with_password_authenticates_and_caches_the_client() {
+        let (url, request) = mock_auth_verifier("HTTP/1.1 200 OK");
+        let config = config_with_auth_verifier(url);
+        login_with_password(&config, "sqluser", "P@ss:w0rd").expect("login");
+        client_for_user(&config, "sqluser").expect("cached client");
+
+        let request = request.join().expect("mock server");
+        assert!(request.starts_with("POST /login?realm=kms"), "{request}");
+        // base64("sqluser:P@ss:w0rd"): only the first `:` separates user and password.
+        assert!(request.contains("c3FsdXNlcjpQQHNzOncwcmQ="), "{request}");
+    }
+
+    #[test]
+    fn login_with_wrong_password_is_refused_and_not_cached() {
+        let (url, request) = mock_auth_verifier("HTTP/1.1 401 Unauthorized");
+        let config = config_with_auth_verifier(url);
+        let result = login_with_password(&config, "sqluser-401", "wrong");
+        request.join().expect("mock server");
+        assert!(matches!(result, Err(KmsError::AuthFailed(_))), "{result:?}");
+        assert!(matches!(
+            client_for_user(&config, "sqluser-401"),
+            Err(KmsError::NoCertForUser(_))
+        ));
+    }
 }

@@ -104,6 +104,17 @@ jobs:
           Build-EkmDll
 
       # -----------------------------------------------------------------------
+      # Unit tests (no SQL Server or KMS needed; integration tests run on a
+      # prepared Windows box with scripts\Prepare-Integration-Tests.ps1)
+      # -----------------------------------------------------------------------
+      - name: Unit tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo test --lib --release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # -----------------------------------------------------------------------
       # Upload: unsigned DLL + PowerShell scripts
       # -----------------------------------------------------------------------
       - name: Prepare build artefact

@@ -14,6 +14,16 @@
 
 use std::process::Command;
 
+use cosmian_kms_client::{
+    KmsClient, KmsClientConfig,
+    kmip_2_1::{
+        kmip_attributes::Attributes,
+        kmip_operations::Locate,
+        kmip_types::{Name, NameType},
+    },
+    reexport::cosmian_http_client::HttpClientConfig,
+};
+
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
@@ -99,6 +109,91 @@ fn provider_id() -> i32 {
         .expect("CosmianEKM provider not found in sys.cryptographic_providers")
 }
 
+/// Drop the credential mapped to `WIN_LOGIN` for the provider, whatever its name.
+fn unmap_provider_credentials() {
+    sqlcmd_ignore(&format!(
+        "DECLARE @cred NVARCHAR(256); \
+         SELECT @cred = c.name FROM sys.server_principal_credentials spc \
+         JOIN sys.credentials c ON c.credential_id = spc.credential_id \
+         JOIN sys.server_principals p ON p.principal_id = spc.principal_id \
+         WHERE p.name = '{WIN_LOGIN}' AND c.target_type = 'CRYPTOGRAPHIC PROVIDER'; \
+         IF @cred IS NOT NULL BEGIN \
+           EXEC('ALTER LOGIN [{WIN_LOGIN}] DROP CREDENTIAL ' + @cred); \
+           EXEC('DROP CREDENTIAL ' + @cred); \
+         END"
+    ));
+}
+
+/// Unique identifiers of the KMS objects whose KMIP `Name` is `name`, located with the mTLS
+/// identity `EKM_IDENTITY` of the deployed `%PROGRAMDATA%\Cosmian\EKM\config.toml`.
+fn locate_by_name(name: &str) -> Vec<String> {
+    let program_data =
+        std::env::var("PROGRAMDATA").unwrap_or_else(|_| r"C:\ProgramData".to_owned());
+    let path = std::path::Path::new(&program_data)
+        .join("Cosmian")
+        .join("EKM")
+        .join("config.toml");
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
+    let config: toml::Value = toml::from_str(&text).expect("config.toml is not valid TOML");
+    let kms = &config["kms"];
+    let cert = kms["certificates"]
+        .as_array()
+        .and_then(|entries| {
+            entries
+                .iter()
+                .find(|c| c["username"].as_str() == Some(EKM_IDENTITY))
+        })
+        .unwrap_or_else(|| panic!("no [[kms.certificates]] entry for '{EKM_IDENTITY}'"));
+
+    let client = KmsClient::new_with_config(KmsClientConfig {
+        http_config: HttpClientConfig {
+            server_url: kms["server_url"]
+                .as_str()
+                .expect("kms.server_url")
+                .to_owned(),
+            accept_invalid_certs: kms
+                .get("accept_invalid_certs")
+                .and_then(toml::Value::as_bool)
+                .unwrap_or(false),
+            tls_client_pem_cert_path: Some(
+                cert["client_cert"]
+                    .as_str()
+                    .expect("client_cert")
+                    .to_owned(),
+            ),
+            tls_client_pem_key_path: Some(
+                cert["client_key"].as_str().expect("client_key").to_owned(),
+            ),
+            ..Default::default()
+        },
+        print_json: Some(false),
+        ..Default::default()
+    })
+    .expect("cannot build the KMS client");
+
+    let request = Locate {
+        attributes: Attributes {
+            name: Some(vec![Name {
+                name_value: name.to_owned(),
+                name_type: NameType::UninterpretedTextString,
+            }]),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let response = tokio::runtime::Runtime::new()
+        .expect("tokio runtime")
+        .block_on(client.locate(request))
+        .unwrap_or_else(|e| panic!("Locate by Name '{name}' failed: {e}"));
+    response
+        .unique_identifier
+        .unwrap_or_default()
+        .iter()
+        .map(ToString::to_string)
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // Test: Prerequisites check
 // ---------------------------------------------------------------------------
@@ -172,17 +267,7 @@ fn t03_provider_algorithms() {
 #[test]
 fn t04_credential_setup() {
     // Drop any credential already mapped to this login (regardless of name).
-    sqlcmd_ignore(&format!(
-        "DECLARE @cred NVARCHAR(256); \
-         SELECT @cred = c.name FROM sys.server_principal_credentials spc \
-         JOIN sys.credentials c ON c.credential_id = spc.credential_id \
-         JOIN sys.server_principals p ON p.principal_id = spc.principal_id \
-         WHERE p.name = '{WIN_LOGIN}' AND c.target_type = 'CRYPTOGRAPHIC PROVIDER'; \
-         IF @cred IS NOT NULL BEGIN \
-           EXEC('ALTER LOGIN [{WIN_LOGIN}] DROP CREDENTIAL ' + @cred); \
-           EXEC('DROP CREDENTIAL ' + @cred); \
-         END"
-    ));
+    unmap_provider_credentials();
     // Also drop our specific test credential if it exists
     sqlcmd_ignore(&format!(
         "ALTER LOGIN [{WIN_LOGIN}] DROP CREDENTIAL {CRED_NAME};"
@@ -493,6 +578,104 @@ fn t12_provider_keys_dmv() {
          FROM sys.dm_cryptographic_provider_keys({pid});"
     ));
     let _ = out;
+}
+
+// ---------------------------------------------------------------------------
+// Test: the keys created by t05/t06 carry their PROVIDER_KEY_NAME as KMIP Name
+// ---------------------------------------------------------------------------
+
+// Runs after t06 (`_` sorts before `b`) and before t07; the keys are dropped by t10/t13.
+// "At least one", not "exactly one": a key dropped by an earlier run is destroyed but stays
+// in the KMS under the same Name.
+#[test]
+fn t06b_keys_are_named_in_the_kms() {
+    for name in [
+        "test-rsa-key-001",
+        "test-rsa-key-001_pk",
+        "test-aes-key-001",
+    ] {
+        let found = locate_by_name(name);
+        assert!(
+            !found.is_empty(),
+            "Locate by Name '{name}' found nothing: the provider did not set the KMIP Name"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test: Auth Verifier login/password as the credential IDENTITY/SECRET
+// ---------------------------------------------------------------------------
+
+/// The name of the credential created by the Auth Verifier test.
+const AV_CRED_NAME: &str = "Cosmian_IntTest_AV_Cred";
+
+/// Map a fresh `IDENTITY`/`SECRET` credential to `WIN_LOGIN`, replacing any mapped one.
+fn map_av_credential(user: &str, password: &str) {
+    unmap_provider_credentials();
+    sqlcmd_ok(&format!(
+        "CREATE CREDENTIAL {AV_CRED_NAME} \
+         WITH IDENTITY = '{user}', SECRET = '{password}' \
+         FOR CRYPTOGRAPHIC PROVIDER CosmianEKM;"
+    ));
+    sqlcmd_ok(&format!(
+        "ALTER LOGIN [{WIN_LOGIN}] ADD CREDENTIAL {AV_CRED_NAME};"
+    ));
+}
+
+// Needs `[kms.auth_verifier]` in the deployed config.toml and an Auth Verifier user without a
+// `[[kms.certificates]]` entry. Skipped unless EKM_TEST_AV_USER and EKM_TEST_AV_PASSWORD are
+// set (the password must not contain a single quote). Runs after t13 and before t99, which
+// drops the mTLS credential that this test replaces.
+#[test]
+fn t98_auth_verifier_login() {
+    let (Ok(user), Ok(password)) = (
+        std::env::var("EKM_TEST_AV_USER"),
+        std::env::var("EKM_TEST_AV_PASSWORD"),
+    ) else {
+        eprintln!("skipped: EKM_TEST_AV_USER / EKM_TEST_AV_PASSWORD not set");
+        return;
+    };
+    sqlcmd_ignore("USE master; DROP SYMMETRIC KEY Cosmian_AV_Key;");
+
+    // The right password opens the session.
+    map_av_credential(&user, &password);
+    let created = sqlcmd(
+        "USE master; \
+         CREATE SYMMETRIC KEY Cosmian_AV_Key \
+         FROM PROVIDER CosmianEKM \
+         WITH ALGORITHM = AES_256, \
+              PROVIDER_KEY_NAME = 'test-av-key-001', \
+              CREATION_DISPOSITION = CREATE_NEW;",
+    );
+
+    // A wrong password is refused when the session opens.
+    map_av_credential(&user, "wrong-password");
+    let (denied_out, denied_err, denied_ok) = sqlcmd(
+        "USE master; \
+         CREATE SYMMETRIC KEY Cosmian_AV_Key_Denied \
+         FROM PROVIDER CosmianEKM \
+         WITH ALGORITHM = AES_256, \
+              PROVIDER_KEY_NAME = 'test-av-key-002', \
+              CREATION_DISPOSITION = CREATE_NEW;",
+    );
+
+    // Clean up with the right password before asserting.
+    map_av_credential(&user, &password);
+    sqlcmd_ignore("USE master; DROP SYMMETRIC KEY Cosmian_AV_Key;");
+    sqlcmd_ignore("USE master; DROP SYMMETRIC KEY Cosmian_AV_Key_Denied;");
+    unmap_provider_credentials();
+
+    let has_sql_error = |out: &str| out.lines().any(|l| l.starts_with("Msg "));
+    assert!(
+        created.2 && !has_sql_error(&created.0),
+        "key creation with the right Auth Verifier password failed.\nstdout: {}\nstderr: {}",
+        created.0,
+        created.1
+    );
+    assert!(
+        !denied_ok || has_sql_error(&denied_out),
+        "key creation with a wrong Auth Verifier password must fail.\nstdout: {denied_out}\nstderr: {denied_err}"
+    );
 }
 
 // ---------------------------------------------------------------------------

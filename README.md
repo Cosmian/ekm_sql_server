@@ -325,6 +325,13 @@ accept_invalid_certs = false
 username    = "admin"
 client_cert = 'C:\ProgramData\Cosmian\EKM\certificates\admin.cert.pem'
 client_key  = 'C:\ProgramData\Cosmian\EKM\certificates\admin.key.pem'
+
+# ── Auth Verifier login (optional) ────────────────────────────────────────────
+# For SQL Server logins without a [[kms.certificates]] entry: the credential
+# IDENTITY / SECRET are an Auth Verifier user name and password (see step 8.3).
+# [kms.auth_verifier]
+# server_url = "https://auth.example.com"   # https, except for localhost
+# realm      = "kms"
 ```
 
 ```powershell
@@ -495,9 +502,17 @@ FROM   sys.cryptographic_providers;
 
 ### Step 8.3 - Create a credential for the provider
 
-The credential carries authentication information (identity / secret) that SQL
-Server passes to the EKM provider when opening a session. Adjust the values to
-match the KMS authentication scheme you configure in `config.toml`.
+The credential carries the authentication information (identity / secret) that SQL
+Server passes to the EKM provider when opening a session. Two modes exist; the
+provider picks one from `config.toml`, per login:
+
+- **mTLS**: `IDENTITY` matches the `username` of a `[[kms.certificates]]` entry. The provider
+  presents that client certificate to the KMS and ignores `SECRET`.
+- **Auth Verifier**: `IDENTITY` has no certificate entry and `[kms.auth_verifier]` is set.
+  `IDENTITY` and `SECRET` are the user name and password of an Auth Verifier user. The provider
+  checks them every time SQL Server opens a session, and uses the JWT it receives toward the KMS.
+  A wrong password makes SQL Server report an authentication failure. Keep the realm session
+  lifetime at least equal to `max_age_seconds`. TOTP (second factor) is not supported.
 
 ```sql
 -- Credential used by the sysadmin who will create keys
@@ -507,6 +522,14 @@ GO
 
 -- Map the credential to your login (replace DOMAIN\YourLogin as appropriate e.g. DESKTOP-7G2ABC\Alice)
 ALTER LOGIN [DOMAIN\YourLogin] ADD CREDENTIAL Cosmian_Admin;
+GO
+```
+
+```sql
+-- Auth Verifier user: IDENTITY / SECRET are its user name and password
+CREATE CREDENTIAL Cosmian_User WITH IDENTITY = 'kms-user', SECRET = 'P@ssw0rd' FOR CRYPTOGRAPHIC PROVIDER CosmianEKM;
+GO
+ALTER LOGIN [DOMAIN\YourLogin] ADD CREDENTIAL Cosmian_User;
 GO
 ```
 
