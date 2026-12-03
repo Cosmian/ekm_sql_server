@@ -28,12 +28,25 @@ use cosmian_kms_client::{
 // Constants
 // ---------------------------------------------------------------------------
 
-/// The hostname\login used for Windows Authentication credential mapping.
-const WIN_LOGIN: &str = "DESKTOP-7KE1EPJ\\bgrieder";
+/// The `DOMAIN\login` used for Windows Authentication credential mapping.
+///
+/// Taken from `EKM_WIN_LOGIN`, else from `USERDOMAIN` and `USERNAME`, so the suite runs on
+/// any machine (developer box or CI runner).
+fn win_login() -> String {
+    if let Ok(login) = std::env::var("EKM_WIN_LOGIN") {
+        return login;
+    }
+    let domain = std::env::var("USERDOMAIN").expect("set EKM_WIN_LOGIN or USERDOMAIN");
+    let user = std::env::var("USERNAME").expect("set EKM_WIN_LOGIN or USERNAME");
+    format!("{domain}\\{user}")
+}
 
 /// The identity string stored in the SQL Server credential.
-/// Must match a `[[kms.certificates]] username` entry in config.toml.
-const EKM_IDENTITY: &str = "admin";
+/// Must match a `[[kms.certificates]] username` entry in config.toml, which the provider
+/// requires to equal the CN of the client certificate. Overridable with `EKM_IDENTITY`.
+fn ekm_identity() -> String {
+    std::env::var("EKM_IDENTITY").unwrap_or_else(|_| "admin".to_owned())
+}
 
 /// The name of the credential created by the tests.
 const CRED_NAME: &str = "Cosmian_IntTest_Cred";
@@ -69,6 +82,75 @@ fn sqlcmd_ok(sql: &str) -> String {
         "SQL error in output.\nSQL: {sql}\nstdout: {stdout}\nstderr: {stderr}"
     );
     stdout
+}
+
+/// Activate the KMS objects tagged `tag` (private and public key of an asymmetric key).
+///
+/// The KMS creates keys `Pre-Active` and refuses Encrypt/Decrypt on them, so the operator
+/// activates each provider key once SQL Server has created it (see the KMS documentation of
+/// the SQL Server integration). The suite does the same, with the client certificate of
+/// `%PROGRAMDATA%\Cosmian\EKM\config.toml`.
+fn activate_kms_keys(tag: &str) {
+    use cosmian_http_client::HttpClientConfig;
+    use cosmian_kms_client::kmip_2_1::{
+        kmip_attributes::Attributes,
+        kmip_operations::{Activate, Locate},
+    };
+    use cosmian_kms_client::{KmsClient, KmsClientConfig};
+
+    let program_data =
+        std::env::var("PROGRAMDATA").unwrap_or_else(|_| r"C:\ProgramData".to_owned());
+    let path = std::path::Path::new(&program_data).join(r"Cosmian\EKM\config.toml");
+    let text = std::fs::read_to_string(&path).expect("read the EKM config.toml");
+    let config: toml::Value = text.parse().expect("parse the EKM config.toml");
+    let kms = config.get("kms").expect("[kms] section in config.toml");
+    let server_url = kms["server_url"].as_str().expect("kms.server_url");
+    let entry = kms["certificates"]
+        .as_array()
+        .and_then(|entries| entries.first())
+        .expect("a [[kms.certificates]] entry");
+
+    let client = KmsClient::new_with_config(KmsClientConfig {
+        http_config: HttpClientConfig {
+            server_url: server_url.to_owned(),
+            accept_invalid_certs: kms
+                .get("accept_invalid_certs")
+                .and_then(toml::Value::as_bool)
+                .unwrap_or(false),
+            ssl_client_pem_cert_path: entry["client_cert"].as_str().map(str::to_owned),
+            ssl_client_pem_key_path: entry["client_key"].as_str().map(str::to_owned),
+            ..Default::default()
+        },
+        gmail_api_conf: None,
+        print_json: Some(false),
+    })
+    .expect("build the KMS client");
+
+    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+    runtime.block_on(async {
+        let mut attributes = Attributes::default();
+        attributes.set_tags([tag]).expect("set the tag");
+        let located = client
+            .locate(Locate {
+                maximum_items: None,
+                offset_items: None,
+                storage_status_mask: None,
+                object_group_member: None,
+                attributes,
+            })
+            .await
+            .expect("locate the provider keys in the KMS");
+        let uids = located.unique_identifier.unwrap_or_default();
+        assert!(!uids.is_empty(), "no KMS object tagged {tag}");
+        for uid in uids {
+            client
+                .activate(Activate {
+                    unique_identifier: uid.clone(),
+                })
+                .await
+                .unwrap_or_else(|e| panic!("activate {uid} (tag {tag}): {e}"));
+        }
+    });
 }
 
 /// Run a T-SQL statement, accepting failure (used for cleanup).
@@ -109,16 +191,17 @@ fn provider_id() -> i32 {
         .expect("CosmianEKM provider not found in sys.cryptographic_providers")
 }
 
-/// Drop the credential mapped to `WIN_LOGIN` for the provider, whatever its name.
+/// Drop the credential mapped to `win_login()` for the provider, whatever its name.
 fn unmap_provider_credentials() {
+    let login = win_login();
     sqlcmd_ignore(&format!(
         "DECLARE @cred NVARCHAR(256); \
          SELECT @cred = c.name FROM sys.server_principal_credentials spc \
          JOIN sys.credentials c ON c.credential_id = spc.credential_id \
          JOIN sys.server_principals p ON p.principal_id = spc.principal_id \
-         WHERE p.name = '{WIN_LOGIN}' AND c.target_type = 'CRYPTOGRAPHIC PROVIDER'; \
+         WHERE p.name = '{login}' AND c.target_type = 'CRYPTOGRAPHIC PROVIDER'; \
          IF @cred IS NOT NULL BEGIN \
-           EXEC('ALTER LOGIN [{WIN_LOGIN}] DROP CREDENTIAL ' + @cred); \
+           EXEC('ALTER LOGIN [{login}] DROP CREDENTIAL ' + @cred); \
            EXEC('DROP CREDENTIAL ' + @cred); \
          END"
     ));
@@ -266,24 +349,26 @@ fn t03_provider_algorithms() {
 
 #[test]
 fn t04_credential_setup() {
+    let login = win_login();
+    let identity = ekm_identity();
     // Drop any credential already mapped to this login (regardless of name).
     unmap_provider_credentials();
     // Also drop our specific test credential if it exists
     sqlcmd_ignore(&format!(
-        "ALTER LOGIN [{WIN_LOGIN}] DROP CREDENTIAL {CRED_NAME};"
+        "ALTER LOGIN [{login}] DROP CREDENTIAL {CRED_NAME};"
     ));
     sqlcmd_ignore(&format!("DROP CREDENTIAL {CRED_NAME};"));
 
     // Create credential with identity matching config.toml [[kms.certificates]] username
     sqlcmd_ok(&format!(
         "CREATE CREDENTIAL {CRED_NAME} \
-         WITH IDENTITY = '{EKM_IDENTITY}', SECRET = 'unused' \
+         WITH IDENTITY = '{identity}', SECRET = 'unused' \
          FOR CRYPTOGRAPHIC PROVIDER CosmianEKM;"
     ));
 
     // Map to current Windows login
     sqlcmd_ok(&format!(
-        "ALTER LOGIN [{WIN_LOGIN}] ADD CREDENTIAL {CRED_NAME};"
+        "ALTER LOGIN [{login}] ADD CREDENTIAL {CRED_NAME};"
     ));
 
     // Verify
@@ -291,7 +376,7 @@ fn t04_credential_setup() {
         "SELECT name, credential_identity FROM sys.credentials WHERE name = '{CRED_NAME}';"
     ));
     assert!(
-        out.contains(EKM_IDENTITY),
+        out.contains(&identity),
         "Credential identity mismatch.\nOutput: {out}"
     );
 }
@@ -322,6 +407,8 @@ fn t05_create_asymmetric_key() {
         out.contains("Cosmian_TestKey_RSA"),
         "Asymmetric key not found.\nOutput: {out}"
     );
+
+    activate_kms_keys("test-rsa-key-001");
 }
 
 // ---------------------------------------------------------------------------
@@ -350,6 +437,8 @@ fn t06_create_symmetric_key() {
         out.contains("Cosmian_TestKey_AES"),
         "Symmetric key not found.\nOutput: {out}"
     );
+
+    activate_kms_keys("test-aes-key-001");
 }
 
 // ---------------------------------------------------------------------------
@@ -413,6 +502,7 @@ fn t07_symmetric_encrypt_decrypt() {
 
 #[test]
 fn t08_tde_encryption() {
+    let identity = ekm_identity();
     sqlcmd_ignore("ALTER DATABASE CosmianEKMTestTDE SET ENCRYPTION OFF;");
     // Give SQL Server a moment to handle TDE shutdown
     std::thread::sleep(std::time::Duration::from_secs(2));
@@ -429,7 +519,7 @@ fn t08_tde_encryption() {
     sqlcmd_ok("CREATE LOGIN Cosmian_TDE_Login FROM ASYMMETRIC KEY Cosmian_TestKey_RSA;");
     sqlcmd_ok(&format!(
         "CREATE CREDENTIAL Cosmian_TDE_Cred \
-         WITH IDENTITY = '{EKM_IDENTITY}', SECRET = 'unused' \
+         WITH IDENTITY = '{identity}', SECRET = 'unused' \
          FOR CRYPTOGRAPHIC PROVIDER CosmianEKM;"
     ));
     sqlcmd_ok("ALTER LOGIN Cosmian_TDE_Login ADD CREDENTIAL Cosmian_TDE_Cred;");
@@ -609,8 +699,9 @@ fn t06b_keys_are_named_in_the_kms() {
 /// The name of the credential created by the Auth Verifier test.
 const AV_CRED_NAME: &str = "Cosmian_IntTest_AV_Cred";
 
-/// Map a fresh `IDENTITY`/`SECRET` credential to `WIN_LOGIN`, replacing any mapped one.
+/// Map a fresh `IDENTITY`/`SECRET` credential to `win_login()`, replacing any mapped one.
 fn map_av_credential(user: &str, password: &str) {
+    let login = win_login();
     unmap_provider_credentials();
     sqlcmd_ok(&format!(
         "CREATE CREDENTIAL {AV_CRED_NAME} \
@@ -618,7 +709,7 @@ fn map_av_credential(user: &str, password: &str) {
          FOR CRYPTOGRAPHIC PROVIDER CosmianEKM;"
     ));
     sqlcmd_ok(&format!(
-        "ALTER LOGIN [{WIN_LOGIN}] ADD CREDENTIAL {AV_CRED_NAME};"
+        "ALTER LOGIN [{login}] ADD CREDENTIAL {AV_CRED_NAME};"
     ));
 }
 
@@ -684,6 +775,7 @@ fn t98_auth_verifier_login() {
 
 #[test]
 fn t99_cleanup() {
+    let login = win_login();
     // TDE cleanup (must disable before dropping)
     sqlcmd_ignore("ALTER DATABASE CosmianEKMTestTDE SET ENCRYPTION OFF;");
     std::thread::sleep(std::time::Duration::from_secs(3));
@@ -705,8 +797,9 @@ fn t99_cleanup() {
     sqlcmd_ignore("USE master; DROP ASYMMETRIC KEY Cosmian_DropTest_RSA;");
 
     // Credential
+    let login = win_login();
     sqlcmd_ignore(&format!(
-        "ALTER LOGIN [{WIN_LOGIN}] DROP CREDENTIAL {CRED_NAME};"
+        "ALTER LOGIN [{login}] DROP CREDENTIAL {CRED_NAME};"
     ));
     sqlcmd_ignore(&format!("DROP CREDENTIAL {CRED_NAME};"));
 }

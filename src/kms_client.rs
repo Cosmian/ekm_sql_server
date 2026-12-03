@@ -13,7 +13,7 @@
 //! `<private_key_uuid>_pk`; the private key UUID is used for decryption.
 //!
 //! All KMIP operations are **async** internally; this module drives them on
-//! a per-call `tokio::runtime::Runtime` so the synchronous EKM entry points
+//! a shared process-wide `tokio::runtime::Runtime` so the synchronous EKM entry points
 //! in `lib.rs` can call them directly.
 
 use std::collections::HashMap;
@@ -177,6 +177,25 @@ fn validate_cert_identity(cert_path: &str, expected_username: &str) -> Result<()
             found_cns.join(", ")
         },
     })
+}
+
+// ---------------------------------------------------------------------------
+// Shared tokio runtime
+// ---------------------------------------------------------------------------
+
+/// Process-wide runtime that drives every KMS call.
+///
+/// The `KmsClient`s are cached and keep HTTP connections alive in their pool; the task that
+/// serves such a connection runs on the runtime that opened it. A runtime created and dropped
+/// per call killed those tasks, and the next call reusing the pooled connection failed with
+/// `DispatchGone` ("runtime dropped the dispatch task").
+fn runtime() -> std::io::Result<&'static tokio::runtime::Runtime> {
+    static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    if let Some(rt) = RUNTIME.get() {
+        return Ok(rt);
+    }
+    let rt = tokio::runtime::Runtime::new()?;
+    Ok(RUNTIME.get_or_init(|| rt))
 }
 
 // ---------------------------------------------------------------------------
@@ -409,7 +428,7 @@ pub fn create_key(
     let kms_client = client_for_user(kms_config, username)?;
 
     // 2. Create key via KMIP (sync wrapper around async operations)
-    let rt = tokio::runtime::Runtime::new()
+    let rt = runtime()
         .map_err(|e| KmsError::CreateKeyError(format!("tokio runtime: {e}")))?;
 
     let unique_id = if is_symmetric {
@@ -552,7 +571,7 @@ pub fn destroy_key(
 
     let kms_client = client_for_user(kms_config, username)?;
 
-    let rt = tokio::runtime::Runtime::new()
+    let rt = runtime()
         .map_err(|e| KmsError::DestroyKeyError(format!("tokio runtime: {e}")))?;
 
     rt.block_on(async {
@@ -613,7 +632,7 @@ pub fn get_key_info_by_id(
 ) -> Result<KeyInfo, KmsError> {
     let kms_client = client_for_user(kms_config, username)?;
 
-    let rt = tokio::runtime::Runtime::new()
+    let rt = runtime()
         .map_err(|e| KmsError::GetKeyError(format!("tokio runtime: {e}")))?;
 
     rt.block_on(get_key_info_async(&kms_client, uuid))
@@ -709,7 +728,7 @@ pub fn encrypt(
 
     let kms_client = client_for_user(kms_config, username)?;
 
-    let rt = tokio::runtime::Runtime::new()
+    let rt = runtime()
         .map_err(|e| KmsError::EncryptError(format!("tokio runtime: {e}")))?;
 
     rt.block_on(encrypt_async(
@@ -851,7 +870,7 @@ pub fn decrypt(
 
     let kms_client = client_for_user(kms_config, username)?;
 
-    let rt = tokio::runtime::Runtime::new()
+    let rt = runtime()
         .map_err(|e| KmsError::DecryptError(format!("tokio runtime: {e}")))?;
 
     rt.block_on(decrypt_async(
@@ -986,7 +1005,7 @@ pub fn export_public_key(
 
     let kms_client = client_for_user(kms_config, username)?;
 
-    let rt = tokio::runtime::Runtime::new()
+    let rt = runtime()
         .map_err(|e| KmsError::ExportError(format!("tokio runtime: {e}")))?;
 
     rt.block_on(export_public_key_async(&kms_client, &uuid))

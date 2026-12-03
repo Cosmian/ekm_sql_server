@@ -44,6 +44,9 @@ $configSrc  = Join-Path $repoRoot "config.test.toml"
 $configDest = "C:\ProgramData\Cosmian\EKM\config.toml"
 $configDir  = Split-Path $configDest -Parent
 if (-not (Test-Path $configDir)) { New-Item -ItemType Directory -Path $configDir -Force | Out-Null }
+if (Select-String -Path $configSrc -Pattern '@[A-Z_]+@' -Quiet) {
+    Write-Error "config.test.toml contains @PLACEHOLDER@ values: fill them in, or use Run-CiIntegration.ps1."
+}
 Copy-Item $configSrc $configDest -Force
 Write-Host "    Config installed at: $configDest"
 
