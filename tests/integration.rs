@@ -74,6 +74,75 @@ fn sqlcmd_ok(sql: &str) -> String {
     stdout
 }
 
+/// Activate the KMS objects tagged `tag` (private and public key of an asymmetric key).
+///
+/// The KMS creates keys `Pre-Active` and refuses Encrypt/Decrypt on them, so the operator
+/// activates each provider key once SQL Server has created it (see the KMS documentation of
+/// the SQL Server integration). The suite does the same, with the client certificate of
+/// `%PROGRAMDATA%\Cosmian\EKM\config.toml`.
+fn activate_kms_keys(tag: &str) {
+    use cosmian_http_client::HttpClientConfig;
+    use cosmian_kms_client::kmip_2_1::{
+        kmip_attributes::Attributes,
+        kmip_operations::{Activate, Locate},
+    };
+    use cosmian_kms_client::{KmsClient, KmsClientConfig};
+
+    let program_data =
+        std::env::var("PROGRAMDATA").unwrap_or_else(|_| r"C:\ProgramData".to_owned());
+    let path = std::path::Path::new(&program_data).join(r"Cosmian\EKM\config.toml");
+    let text = std::fs::read_to_string(&path).expect("read the EKM config.toml");
+    let config: toml::Value = text.parse().expect("parse the EKM config.toml");
+    let kms = config.get("kms").expect("[kms] section in config.toml");
+    let server_url = kms["server_url"].as_str().expect("kms.server_url");
+    let entry = kms["certificates"]
+        .as_array()
+        .and_then(|entries| entries.first())
+        .expect("a [[kms.certificates]] entry");
+
+    let client = KmsClient::new_with_config(KmsClientConfig {
+        http_config: HttpClientConfig {
+            server_url: server_url.to_owned(),
+            accept_invalid_certs: kms
+                .get("accept_invalid_certs")
+                .and_then(toml::Value::as_bool)
+                .unwrap_or(false),
+            ssl_client_pem_cert_path: entry["client_cert"].as_str().map(str::to_owned),
+            ssl_client_pem_key_path: entry["client_key"].as_str().map(str::to_owned),
+            ..Default::default()
+        },
+        gmail_api_conf: None,
+        print_json: Some(false),
+    })
+    .expect("build the KMS client");
+
+    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+    runtime.block_on(async {
+        let mut attributes = Attributes::default();
+        attributes.set_tags([tag]).expect("set the tag");
+        let located = client
+            .locate(Locate {
+                maximum_items: None,
+                offset_items: None,
+                storage_status_mask: None,
+                object_group_member: None,
+                attributes,
+            })
+            .await
+            .expect("locate the provider keys in the KMS");
+        let uids = located.unique_identifier.unwrap_or_default();
+        assert!(!uids.is_empty(), "no KMS object tagged {tag}");
+        for uid in uids {
+            client
+                .activate(Activate {
+                    unique_identifier: uid.clone(),
+                })
+                .await
+                .unwrap_or_else(|e| panic!("activate {uid} (tag {tag}): {e}"));
+        }
+    });
+}
+
 /// Run a T-SQL statement, accepting failure (used for cleanup).
 fn sqlcmd_ignore(sql: &str) {
     let _ = sqlcmd(sql);
@@ -252,6 +321,8 @@ fn t05_create_asymmetric_key() {
         out.contains("Cosmian_TestKey_RSA"),
         "Asymmetric key not found.\nOutput: {out}"
     );
+
+    activate_kms_keys("test-rsa-key-001");
 }
 
 // ---------------------------------------------------------------------------
@@ -280,6 +351,8 @@ fn t06_create_symmetric_key() {
         out.contains("Cosmian_TestKey_AES"),
         "Symmetric key not found.\nOutput: {out}"
     );
+
+    activate_kms_keys("test-aes-key-001");
 }
 
 // ---------------------------------------------------------------------------
