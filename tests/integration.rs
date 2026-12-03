@@ -18,8 +18,8 @@ use cosmian_kms_client::{
     KmsClient, KmsClientConfig,
     kmip_2_1::{
         kmip_attributes::Attributes,
-        kmip_operations::Locate,
-        kmip_types::{Name, NameType},
+        kmip_operations::{Activate, Locate},
+        kmip_types::{Name, NameType, UniqueIdentifier},
     },
     reexport::cosmian_http_client::HttpClientConfig,
 };
@@ -84,75 +84,6 @@ fn sqlcmd_ok(sql: &str) -> String {
     stdout
 }
 
-/// Activate the KMS objects tagged `tag` (private and public key of an asymmetric key).
-///
-/// The KMS creates keys `Pre-Active` and refuses Encrypt/Decrypt on them, so the operator
-/// activates each provider key once SQL Server has created it (see the KMS documentation of
-/// the SQL Server integration). The suite does the same, with the client certificate of
-/// `%PROGRAMDATA%\Cosmian\EKM\config.toml`.
-fn activate_kms_keys(tag: &str) {
-    use cosmian_http_client::HttpClientConfig;
-    use cosmian_kms_client::kmip_2_1::{
-        kmip_attributes::Attributes,
-        kmip_operations::{Activate, Locate},
-    };
-    use cosmian_kms_client::{KmsClient, KmsClientConfig};
-
-    let program_data =
-        std::env::var("PROGRAMDATA").unwrap_or_else(|_| r"C:\ProgramData".to_owned());
-    let path = std::path::Path::new(&program_data).join(r"Cosmian\EKM\config.toml");
-    let text = std::fs::read_to_string(&path).expect("read the EKM config.toml");
-    let config: toml::Value = text.parse().expect("parse the EKM config.toml");
-    let kms = config.get("kms").expect("[kms] section in config.toml");
-    let server_url = kms["server_url"].as_str().expect("kms.server_url");
-    let entry = kms["certificates"]
-        .as_array()
-        .and_then(|entries| entries.first())
-        .expect("a [[kms.certificates]] entry");
-
-    let client = KmsClient::new_with_config(KmsClientConfig {
-        http_config: HttpClientConfig {
-            server_url: server_url.to_owned(),
-            accept_invalid_certs: kms
-                .get("accept_invalid_certs")
-                .and_then(toml::Value::as_bool)
-                .unwrap_or(false),
-            ssl_client_pem_cert_path: entry["client_cert"].as_str().map(str::to_owned),
-            ssl_client_pem_key_path: entry["client_key"].as_str().map(str::to_owned),
-            ..Default::default()
-        },
-        gmail_api_conf: None,
-        print_json: Some(false),
-    })
-    .expect("build the KMS client");
-
-    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
-    runtime.block_on(async {
-        let mut attributes = Attributes::default();
-        attributes.set_tags([tag]).expect("set the tag");
-        let located = client
-            .locate(Locate {
-                maximum_items: None,
-                offset_items: None,
-                storage_status_mask: None,
-                object_group_member: None,
-                attributes,
-            })
-            .await
-            .expect("locate the provider keys in the KMS");
-        let uids = located.unique_identifier.unwrap_or_default();
-        assert!(!uids.is_empty(), "no KMS object tagged {tag}");
-        for uid in uids {
-            client
-                .activate(Activate {
-                    unique_identifier: uid.clone(),
-                })
-                .await
-                .unwrap_or_else(|e| panic!("activate {uid} (tag {tag}): {e}"));
-        }
-    });
-}
-
 /// Run a T-SQL statement, accepting failure (used for cleanup).
 fn sqlcmd_ignore(sql: &str) {
     let _ = sqlcmd(sql);
@@ -207,9 +138,10 @@ fn unmap_provider_credentials() {
     ));
 }
 
-/// Unique identifiers of the KMS objects whose KMIP `Name` is `name`, located with the mTLS
-/// identity `EKM_IDENTITY` of the deployed `%PROGRAMDATA%\Cosmian\EKM\config.toml`.
-fn locate_by_name(name: &str) -> Vec<String> {
+/// KMS client authenticated with the mTLS identity `ekm_identity()` of the deployed
+/// `%PROGRAMDATA%\Cosmian\EKM\config.toml`.
+fn kms_client() -> KmsClient {
+    let identity = ekm_identity();
     let program_data =
         std::env::var("PROGRAMDATA").unwrap_or_else(|_| r"C:\ProgramData".to_owned());
     let path = std::path::Path::new(&program_data)
@@ -225,11 +157,11 @@ fn locate_by_name(name: &str) -> Vec<String> {
         .and_then(|entries| {
             entries
                 .iter()
-                .find(|c| c["username"].as_str() == Some(EKM_IDENTITY))
+                .find(|c| c["username"].as_str() == Some(identity.as_str()))
         })
-        .unwrap_or_else(|| panic!("no [[kms.certificates]] entry for '{EKM_IDENTITY}'"));
+        .unwrap_or_else(|| panic!("no [[kms.certificates]] entry for '{identity}'"));
 
-    let client = KmsClient::new_with_config(KmsClientConfig {
+    KmsClient::new_with_config(KmsClientConfig {
         http_config: HttpClientConfig {
             server_url: kms["server_url"]
                 .as_str()
@@ -253,8 +185,12 @@ fn locate_by_name(name: &str) -> Vec<String> {
         print_json: Some(false),
         ..Default::default()
     })
-    .expect("cannot build the KMS client");
+    .expect("cannot build the KMS client")
+}
 
+/// Unique identifiers of the KMS objects whose KMIP `Name` is `name`.
+fn locate_by_name(name: &str) -> Vec<String> {
+    let client = kms_client();
     let request = Locate {
         attributes: Attributes {
             name: Some(vec![Name {
@@ -275,6 +211,28 @@ fn locate_by_name(name: &str) -> Vec<String> {
         .iter()
         .map(ToString::to_string)
         .collect()
+}
+
+/// Activate the KMS objects named `name` (and `<name>_pk`, the public key of an asymmetric key).
+///
+/// The KMS creates keys `Pre-Active` and refuses Encrypt/Decrypt on them, so the operator
+/// activates each provider key once SQL Server has created it (see the KMS documentation of
+/// the SQL Server integration). The suite does the same.
+fn activate_kms_keys(name: &str) {
+    let uids: Vec<String> = [name.to_owned(), format!("{name}_pk")]
+        .iter()
+        .flat_map(|n| locate_by_name(n))
+        .collect();
+    assert!(!uids.is_empty(), "no KMS object named {name}");
+    let client = kms_client();
+    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+    for uid in uids {
+        runtime
+            .block_on(client.activate(Activate {
+                unique_identifier: UniqueIdentifier::TextString(uid.clone()),
+            }))
+            .unwrap_or_else(|e| panic!("activate {uid} ({name}): {e}"));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -775,7 +733,6 @@ fn t98_auth_verifier_login() {
 
 #[test]
 fn t99_cleanup() {
-    let login = win_login();
     // TDE cleanup (must disable before dropping)
     sqlcmd_ignore("ALTER DATABASE CosmianEKMTestTDE SET ENCRYPTION OFF;");
     std::thread::sleep(std::time::Duration::from_secs(3));
