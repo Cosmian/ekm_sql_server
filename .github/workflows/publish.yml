@@ -1,0 +1,99 @@
+---
+name: Publish
+
+# Release pipeline, triggered by pushing an X.Y.Z tag (no `v` prefix):
+#   1. validate: tag == Cargo.toml version and CHANGELOG.md has a non-empty `## [X.Y.Z]` section.
+#   2. build: build.yml (build, Azure Trusted Signing, signature check, upload to
+#      package.cosmian.com under /mnt/package/ekm_sql_server/X.Y.Z/windows/x86_64/).
+#   3. github-release: GitHub Release with the signed DLL, a deployment zip and SHA256SUMS.txt,
+#      body taken from the CHANGELOG.md section.
+
+on:
+  push:
+    tags:
+      - '[0-9]+.[0-9]+.[0-9]+'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Validate tag and changelog
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Check tag, Cargo.toml version and CHANGELOG.md
+        env:
+          TAG: ${{ github.ref_name }}
+        run: bash .github/scripts/check_release.sh "${TAG}" "${RUNNER_TEMP}/release_notes.md"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-notes
+          path: ${{ runner.temp }}/release_notes.md
+          retention-days: 1
+          if-no-files-found: error
+
+  build:
+    name: Build, sign and upload
+    needs: validate
+    uses: ./.github/workflows/build.yml
+    secrets: inherit
+
+  github-release:
+    name: Create GitHub Release
+    needs: [validate, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # GitHub Release and its assets
+    steps:
+      # Scripts and docs of the bundle come from the tagged commit, the DLL from the signed artifact.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: cosmian-ekm-sql-server-signed
+          path: ${{ runner.temp }}/signed
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-notes
+          path: ${{ runner.temp }}/notes
+
+      - name: Assemble release assets
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          mapfile -t dlls < <(find "${RUNNER_TEMP}/signed" -type f -name cosmian_ekm_sql_server.dll)
+          [ "${#dlls[@]}" -eq 1 ] || { echo "::error::Expected one signed DLL, found ${#dlls[@]}"; exit 1; }
+          bundle="cosmian-ekm-sql-server-${TAG}-windows-x86_64"
+          dist="${RUNNER_TEMP}/dist"
+          mkdir -p "${dist}/${bundle}/scripts"
+          cp "${dlls[0]}" "${dist}/"
+          cp "${dlls[0]}" "${dist}/${bundle}/"
+          cp scripts/*.ps1 "${dist}/${bundle}/scripts/"
+          cp config.toml.example README.md DEPLOY.md FLOWS.md CHANGELOG.md LICENSE "${dist}/${bundle}/"
+          cd "${dist}"
+          zip -r "${bundle}.zip" "${bundle}"
+          sha256sum "${bundle}.zip" cosmian_ekm_sql_server.dll >SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3
+        with:
+          name: ${{ github.ref_name }}
+          body_path: ${{ runner.temp }}/notes/release_notes.md
+          fail_on_unmatched_files: true
+          files: |
+            ${{ runner.temp }}/dist/cosmian-ekm-sql-server-${{ github.ref_name }}-windows-x86_64.zip
+            ${{ runner.temp }}/dist/cosmian_ekm_sql_server.dll
+            ${{ runner.temp }}/dist/SHA256SUMS.txt

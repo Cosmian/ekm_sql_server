@@ -91,6 +91,12 @@ copy the KMS CA certificate so TLS verification succeeds.
 
 ## 5. Deploy the DLL
 
+A released DLL is already signed by Cosmian (Azure Trusted Signing). Download
+`cosmian-ekm-sql-server-X.Y.Z-windows-x86_64.zip` from the GitHub Release, verify it against `SHA256SUMS.txt`
+(`Get-FileHash <zip> -Algorithm SHA256`), extract it and, from the extracted folder, run
+`scripts\Deploy-EkmDll.ps1 -DllPath .\cosmian_ekm_sql_server.dll` (the script default
+`target\release\cosmian_ekm_sql_server.dll` only exists in a source checkout).
+
 ```powershell
 # Must be run as Administrator
 scripts\Deploy-EkmDll.ps1

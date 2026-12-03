@@ -69,6 +69,7 @@ For development and testing, see below.
   - [Notes](#notes)
 - [Project structure](#project-structure)
 - [License](#license)
+- [Releasing](#releasing)
 
 ---
 
@@ -1038,3 +1039,20 @@ scripts/
 ## License
 
 See [LICENSE](LICENSE).
+
+## Releasing
+
+Release tags are `X.Y.Z` (no `v` prefix) and must equal `version` in `Cargo.toml`.
+
+1. On a branch merged into `develop` then `main`: set `version = "X.Y.Z"` in `Cargo.toml`, run
+   `cargo update --workspace` to refresh `Cargo.lock`, rename `## [Unreleased]` in `CHANGELOG.md` to
+   `## [X.Y.Z] - YYYY-MM-DD` and add a fresh empty `## [Unreleased]` above it.
+2. Tag the `main` merge commit and push it: `git tag -a X.Y.Z -m "X.Y.Z" && git push origin X.Y.Z`.
+3. The `Publish` workflow (`.github/workflows/publish.yml`) checks the tag against `Cargo.toml` and `CHANGELOG.md`,
+   builds and signs the DLL, uploads it to `https://package.cosmian.com/ekm_sql_server/X.Y.Z/windows/x86_64/` and
+   creates the GitHub Release (signed DLL, deployment zip, `SHA256SUMS.txt`; body = the `CHANGELOG.md` section). If
+   validation fails, fix `Cargo.toml`/`CHANGELOG.md` on `main` and tag again with a new patch version: tags are never
+   moved or deleted.
+4. Never change the provider `version` struct in `SqlCryptGetProviderInfo` for a release; SQL Server rejects the DLL
+   if it changes (see
+   [Provider error code: 0](#msg-33029---cannot-initialize-cryptographic-provider-provider-error-code-0-success)).
